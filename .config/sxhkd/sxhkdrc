@@ -1,0 +1,6 @@
+
+XF86LaunchA
+    /home/shivam/.local/bin/screenshot.sh full
+
+XF86LaunchB
+    /home/shivam/.local/bin/screenshot.sh region

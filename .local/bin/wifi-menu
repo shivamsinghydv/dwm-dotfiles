@@ -1,0 +1,387 @@
+#!/bin/bash
+# wifi-menu (fast) - saved Wi-Fi networks: connect / disconnect / forget
+# Needs: NetworkManager (nmcli) and rofi (falls back to dmenu).
+# Usage: wifi-menu            open the menu
+#        wifi-menu --print    just print the list (for testing)
+#
+# Speed notes:
+#  - never rescans on open (uses NetworkManager's cached scan results);
+#    pick "Rescan" in the menu when you actually want a fresh scan
+#  - SSID lookups for saved profiles are cached in ~/.cache/wifi-menu
+#  - connect/disconnect run in the background, result comes as a notification
+
+set -u
+export LC_ALL=C
+
+command -v nmcli >/dev/null || { echo "nmcli (NetworkManager) not found" >&2; exit 1; }
+
+notify() { command -v notify-send >/dev/null && notify-send -a wifi-menu "$@"; return 0; }
+
+THEME='window { location: northeast; anchor: northeast; width: 440px; y-offset: 40px; x-offset: -12px; }'
+if command -v rofi >/dev/null; then
+    menu()    { rofi -dmenu -i -p "$1" -theme-str "$THEME"; }
+    askpass() { rofi -dmenu -password -p "$1" -lines 0 -theme-str "$THEME listview { enabled: false; }" </dev/null; }
+else
+    menu()    { dmenu -i -l 12 -p "$1"; }
+    askpass() { dmenu -p "$1" </dev/null; }
+fi
+
+WIFI_TYPE_RE='^(wifi|802-11-wireless)$'
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/wifi-menu"
+CACHE="$CACHE_DIR/ssid-map"
+mkdir -p "$CACHE_DIR"; touch "$CACHE"
+
+declare -A SIG=() SEC=() ACTIVE=() SAVED_SSID=() LINE2NAME=() NAME2SSID=()
+PROFILES=()   # saved wifi profile names, in nmcli order
+
+# --- one call: saved wifi profiles + which are active ------------------------
+load_profiles() {
+    PROFILES=(); ACTIVE=()
+    local type name dev
+    while IFS=: read -r type name dev; do
+        [[ "$type" =~ $WIFI_TYPE_RE ]] || continue
+        PROFILES+=("$name")
+        [ -n "$dev" ] && ACTIVE[$name]=1
+    done < <(nmcli -t --escape no -f TYPE,NAME,DEVICE connection show 2>/dev/null)
+}
+
+# --- name -> ssid, cached; only unknown profiles are looked up (in parallel) -
+load_ssids() {
+    NAME2SSID=()
+    local name ssid missing=()
+    while IFS=$'\t' read -r name ssid; do
+        [ -n "$name" ] && NAME2SSID[$name]="$ssid"
+    done < "$CACHE"
+
+    for name in "${PROFILES[@]}"; do
+        [ -n "${NAME2SSID[$name]+x}" ] || missing+=("$name")
+    done
+
+    if [ "${#missing[@]}" -gt 0 ]; then
+        while IFS=$'\t' read -r name ssid; do
+            [ -n "$name" ] || continue
+            [ -n "$ssid" ] || ssid="$name"
+            NAME2SSID[$name]="$ssid"
+            printf '%s\t%s\n' "$name" "$ssid" >> "$CACHE"
+        done < <(printf '%s\n' "${missing[@]}" | xargs -d '\n' -P 8 -I{} sh -c \
+            'printf "%s\t%s\n" "$1" "$(nmcli -g 802-11-wireless.ssid connection show id "$1" 2>/dev/null)"' _ {})
+    fi
+}
+
+# --- scan results: SIG[ssid]=best signal, SEC[ssid]=security -----------------
+# $1 = "no" (cached, instant) or "yes" (real rescan)
+scan() {
+    SIG=(); SEC=()
+    local line sig rest sec ssid
+    while IFS= read -r line; do
+        sig="${line%%:*}"; rest="${line#*:}"
+        sec="${rest%%:*}"; ssid="${rest#*:}"
+        [ -n "$ssid" ] || continue
+        if [ -z "${SIG[$ssid]:-}" ] || [ "$sig" -gt "${SIG[$ssid]}" ] 2>/dev/null; then
+            SIG[$ssid]="$sig"; SEC[$ssid]="$sec"
+        fi
+    done < <(nmcli -t --escape no -f SIGNAL,SECURITY,SSID device wifi list --rescan "${1:-no}" 2>/dev/null)
+}
+
+# --- main list: connected, then in range (strongest first), then out of range
+build_list() {
+    LINE2NAME=(); SAVED_SSID=()
+    local name ssid sig rank sortv line rows=()
+    for name in "${PROFILES[@]}"; do
+        ssid="${NAME2SSID[$name]:-$name}"
+        SAVED_SSID[$ssid]=1
+        sig="${SIG[$ssid]:-}"
+        if [ -n "${ACTIVE[$name]:-}" ]; then
+            rank=0; sortv="${sig:-0}"
+            line="● $name    connected${sig:+  ${sig}%}"
+        elif [ -n "$sig" ]; then
+            rank=1; sortv="$sig"
+            line="○ $name    in range  ${sig}%"
+        else
+            rank=2; sortv=0
+            line="× $name    out of range"
+        fi
+        LINE2NAME[$line]="$name"
+        rows+=("${rank}"$'\t'"${sortv}"$'\t'"${line}")
+    done
+    [ "${#rows[@]}" -gt 0 ] || return 0
+    printf '%s\n' "${rows[@]}" | sort -t$'\t' -k1,1n -k2,2nr | cut -f3
+}
+
+# --- actions (background so the menu closes instantly) -----------------------
+do_connect() {
+    notify "Wi-Fi" "Connecting to $1…"
+    (
+        if out="$(nmcli connection up id "$1" 2>&1)"; then
+            notify "Wi-Fi" "Connected to $1"
+        else
+            notify -u critical "Wi-Fi" "Could not connect to $1: ${out##*Error: }"
+        fi
+    ) >/dev/null 2>&1 &
+    disown
+}
+
+do_disconnect() {
+    (
+        nmcli connection down id "$1" >/dev/null 2>&1 && notify "Wi-Fi" "Disconnected from $1"
+    ) >/dev/null 2>&1 &
+    disown
+}
+
+do_forget() {
+    local ans
+    ans="$(printf 'No\nYes, forget %s\n' "$1" | menu "Forget?")" || return 0
+    case "$ans" in
+        Yes*)
+            (
+                nmcli connection delete id "$1" >/dev/null 2>&1 && notify "Wi-Fi" "Forgot $1"
+                # drop it from the ssid cache
+                grep -vF -- "$1"$'\t' "$CACHE" > "$CACHE.tmp" 2>/dev/null; mv -f "$CACHE.tmp" "$CACHE"
+            ) >/dev/null 2>&1 &
+            disown ;;
+    esac
+}
+
+toggle_autoconnect() {
+    local cur new
+    cur="$(nmcli -g connection.autoconnect connection show id "$1" 2>/dev/null)"
+    [ "$cur" = "yes" ] && new=no || new=yes
+    nmcli connection modify id "$1" connection.autoconnect "$new" \
+        && notify "Wi-Fi" "Auto-connect $new for $1"
+}
+
+profile_menu() {
+    local name="$1" opts="" choice
+    if [ -n "${ACTIVE[$name]:-}" ]; then opts+="Disconnect"$'\n'; else opts+="Connect"$'\n'; fi
+    opts+="Toggle auto-connect"$'\n'"Forget"$'\n'"← Back"
+    choice="$(printf '%s\n' "$opts" | menu "$name")" || return 0
+    case "$choice" in
+        Connect)               do_connect "$name" ;;
+        Disconnect)            do_disconnect "$name" ;;
+        "Toggle auto-connect") toggle_autoconnect "$name" ;;
+        Forget)                do_forget "$name" ;;
+    esac
+}
+
+new_network_menu() {
+    # show cached results instantly; "Rescan" does a real (slow) scan on demand
+    scan no
+    local mode=cached
+    while true; do
+        local rows=() ssid sec line pick pw
+        declare -A L2S=()
+        for ssid in "${!SIG[@]}"; do
+            [ -n "${SAVED_SSID[$ssid]:-}" ] && continue
+            sec="${SEC[$ssid]}"; [ "$sec" = "--" ] && sec=""
+            line="○ $ssid    ${SIG[$ssid]}%${sec:+  🔒 $sec}"
+            L2S[$line]="$ssid"
+            rows+=("${SIG[$ssid]}"$'\t'"$line")
+        done
+        pick="$({ [ "${#rows[@]}" -gt 0 ] && printf '%s\n' "${rows[@]}" | sort -t$'\t' -k1,1nr | cut -f2; printf '%s\n' "$E_RESCAN"; } | menu "new network")" || return 0
+        [ -n "$pick" ] || return 0
+        if [ "$pick" = "$E_RESCAN" ]; then
+            notify "Wi-Fi" "Scanning…"
+            scan yes
+            continue
+        fi
+        ssid="${L2S[$pick]:-}"; [ -n "$ssid" ] || return 0
+        break
+    done
+
+    local args=(device wifi connect "$ssid")
+    if [ -n "${SEC[$ssid]}" ] && [ "${SEC[$ssid]}" != "--" ]; then
+        pw="$(askpass "password for $ssid")" || return 0
+        [ -n "$pw" ] || return 0
+        args+=(password "$pw")
+    fi
+    (
+        notify "Wi-Fi" "Connecting to $ssid…"
+        if nmcli "${args[@]}" >/dev/null 2>&1; then
+            notify "Wi-Fi" "Connected to $ssid"
+        else
+            notify -u critical "Wi-Fi" "Could not connect to $ssid"
+        fi
+    ) >/dev/null 2>&1 &
+    disown
+}
+
+toggle_radio() {
+    (
+        if [ "$(nmcli radio wifi)" = "enabled" ]; then
+            nmcli radio wifi off && notify "Wi-Fi" "Wi-Fi off"
+        else
+            nmcli radio wifi on && notify "Wi-Fi" "Wi-Fi on"
+        fi
+    ) >/dev/null 2>&1 &
+    disown
+}
+
+# --- main list: connected, then in range (strongest first), then out of range
+build_list() {
+    LINE2NAME=(); SAVED_SSID=()
+    local name ssid sig rank sortv line rows=()
+    for name in "${PROFILES[@]}"; do
+        ssid="${NAME2SSID[$name]:-$name}"
+        SAVED_SSID[$ssid]=1
+        sig="${SIG[$ssid]:-}"
+        if [ -n "${ACTIVE[$name]:-}" ]; then
+            rank=0; sortv="${sig:-0}"
+            line="● $name    connected${sig:+  ${sig}%}"
+        elif [ -n "$sig" ]; then
+            rank=1; sortv="$sig"
+            line="○ $name    in range  ${sig}%"
+        else
+            rank=2; sortv=0
+            line="× $name    out of range"
+        fi
+        LINE2NAME[$line]="$name"
+        rows+=("${rank}"$'\t'"${sortv}"$'\t'"${line}")
+    done
+    [ "${#rows[@]}" -gt 0 ] || return 0
+    printf '%s\n' "${rows[@]}" | sort -t$'\t' -k1,1n -k2,2nr | cut -f3
+}
+
+# --- actions (background so the menu closes instantly) -----------------------
+do_connect() {
+    notify "Wi-Fi" "Connecting to $1…"
+    (
+        if out="$(nmcli connection up id "$1" 2>&1)"; then
+            notify "Wi-Fi" "Connected to $1"
+        else
+            notify -u critical "Wi-Fi" "Could not connect to $1: ${out##*Error: }"
+        fi
+    ) >/dev/null 2>&1 &
+    disown
+}
+
+do_disconnect() {
+    (
+        nmcli connection down id "$1" >/dev/null 2>&1 && notify "Wi-Fi" "Disconnected from $1"
+    ) >/dev/null 2>&1 &
+    disown
+}
+
+do_forget() {
+    local ans
+    ans="$(printf 'No\nYes, forget %s\n' "$1" | menu "Forget?")" || return 0
+    case "$ans" in
+        Yes*)
+            (
+                nmcli connection delete id "$1" >/dev/null 2>&1 && notify "Wi-Fi" "Forgot $1"
+                # drop it from the ssid cache
+                grep -vF -- "$1"$'\t' "$CACHE" > "$CACHE.tmp" 2>/dev/null; mv -f "$CACHE.tmp" "$CACHE"
+            ) >/dev/null 2>&1 &
+            disown ;;
+    esac
+}
+
+toggle_autoconnect() {
+    local cur new
+    cur="$(nmcli -g connection.autoconnect connection show id "$1" 2>/dev/null)"
+    [ "$cur" = "yes" ] && new=no || new=yes
+    nmcli connection modify id "$1" connection.autoconnect "$new" \
+        && notify "Wi-Fi" "Auto-connect $new for $1"
+}
+
+profile_menu() {
+    local name="$1" opts="" choice
+    if [ -n "${ACTIVE[$name]:-}" ]; then opts+="Disconnect"$'\n'; else opts+="Connect"$'\n'; fi
+    opts+="Toggle auto-connect"$'\n'"Forget"$'\n'"← Back"
+    choice="$(printf '%s\n' "$opts" | menu "$name")" || return 0
+    case "$choice" in
+        Connect)               do_connect "$name" ;;
+        Disconnect)            do_disconnect "$name" ;;
+        "Toggle auto-connect") toggle_autoconnect "$name" ;;
+        Forget)                do_forget "$name" ;;
+    esac
+}
+
+new_network_menu() {
+    # show cached results instantly; "Rescan" does a real (slow) scan on demand
+    scan no
+    local mode=cached
+    while true; do
+        local rows=() ssid sec line pick pw
+        declare -A L2S=()
+        for ssid in "${!SIG[@]}"; do
+            [ -n "${SAVED_SSID[$ssid]:-}" ] && continue
+            sec="${SEC[$ssid]}"; [ "$sec" = "--" ] && sec=""
+            line="○ $ssid    ${SIG[$ssid]}%${sec:+  🔒 $sec}"
+            L2S[$line]="$ssid"
+            rows+=("${SIG[$ssid]}"$'\t'"$line")
+        done
+        pick="$({ [ "${#rows[@]}" -gt 0 ] && printf '%s\n' "${rows[@]}" | sort -t$'\t' -k1,1nr | cut -f2; printf '%s\n' "$E_RESCAN"; } | menu "new network")" || return 0
+        [ -n "$pick" ] || return 0
+        if [ "$pick" = "$E_RESCAN" ]; then
+            notify "Wi-Fi" "Scanning…"
+            scan yes
+            continue
+        fi
+        ssid="${L2S[$pick]:-}"; [ -n "$ssid" ] || return 0
+        break
+    done
+
+    local args=(device wifi connect "$ssid")
+    if [ -n "${SEC[$ssid]}" ] && [ "${SEC[$ssid]}" != "--" ]; then
+        pw="$(askpass "password for $ssid")" || return 0
+        [ -n "$pw" ] || return 0
+        args+=(password "$pw")
+    fi
+    (
+        notify "Wi-Fi" "Connecting to $ssid…"
+        if nmcli "${args[@]}" >/dev/null 2>&1; then
+            notify "Wi-Fi" "Connected to $ssid"
+        else
+            notify -u critical "Wi-Fi" "Could not connect to $ssid"
+        fi
+    ) >/dev/null 2>&1 &
+    disown
+}
+
+toggle_radio() {
+    if [ "$(nmcli radio wifi)" = "enabled" ]; then nmcli radio wifi off; notify "Wi-Fi" "Wi-Fi off"
+    else nmcli radio wifi on; notify "Wi-Fi" "Wi-Fi on"; fi
+}
+
+# --- main ---------------------------------------------------------------------
+E_RESCAN="⟳  Rescan"
+E_NEW="+  Connect to a new network…"
+E_RADIO="⏻  Turn Wi-Fi on/off"
+E_TUI="⚙  Advanced (nmtui)"
+
+main() {
+    local radio list choice rescan=no
+    while true; do
+        radio="$(nmcli radio wifi 2>/dev/null)"
+        if [ "$radio" != "enabled" ]; then
+            choice="$(printf '%s\n' "$E_RADIO" | menu "wi-fi is off")" || return 0
+            [ "$choice" = "$E_RADIO" ] && toggle_radio
+            return 0
+        fi
+
+        load_profiles
+        load_ssids
+        scan "$rescan"; rescan=no
+        list="$(build_list)"
+
+        if [ "${1:-}" = "--print" ]; then printf '%s\n' "$list"; return 0; fi
+
+        choice="$({ [ -n "$list" ] && printf '%s\n' "$list"; printf '%s\n%s\n%s\n%s\n' "$E_RESCAN" "$E_NEW" "$E_RADIO" "$E_TUI"; } | menu "wi-fi")" || return 0
+        [ -n "$choice" ] || return 0
+
+        case "$choice" in
+            "$E_RESCAN") rescan=yes ;;                 # loops back with a fresh scan
+            "$E_NEW")    new_network_menu; return 0 ;;
+            "$E_RADIO")  toggle_radio; return 0 ;;
+            "$E_TUI")    ${TERMINAL:-st} -e nmtui & return 0 ;;
+            *)
+                if [ -n "${LINE2NAME[$choice]:-}" ]; then
+                    profile_menu "${LINE2NAME[$choice]}"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+}
+
+main "$@"

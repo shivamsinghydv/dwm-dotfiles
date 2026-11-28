@@ -1,0 +1,126 @@
+#!/bin/bash
+# powermenu - rounded 2x2 power menu (Lock, Sleep / Reboot, Shutdown), styled from your bar theme.
+#   powermenu              open it
+#   powermenu --dry-run    open it, but only print what would happen (safe for trying)
+# Keys: arrows / Tab to move, Enter to choose, Esc to close.
+#       l = lock  s = sleep  r = reboot  p = power off
+# Hover highlights a tile, a single click chooses it.
+# Needs: rofi, a Nerd Font (JetBrainsMono Nerd Font), systemctl.
+
+DRY=0
+[ "${1:-}" = "--dry-run" ] && DRY=1
+here="$(dirname "$(readlink -f "$0")")"
+
+# ---- colours from the bar theme (the one bar.sh loads) ---------------------------
+load_theme() {
+    local bar name f
+    for bar in "$HOME/.config/chadwm/scripts/bar.sh" "$HOME/chadwm/scripts/bar.sh"; do
+        [ -f "$bar" ] || continue
+        name="$(grep -oE 'bar_themes/[A-Za-z0-9_-]+' "$bar" | head -1 | cut -d/ -f2)"
+        [ -n "$name" ] && break
+    done
+    for f in "$HOME/.config/chadwm/scripts/bar_themes/${name:-tokyonight}" \
+        "$HOME/chadwm/scripts/bar_themes/${name:-tokyonight}"; do
+        [ -f "$f" ] && {
+            . "$f"
+            break
+        }
+    done
+    black="${black:-#1a1b26}"
+    grey="${grey:-#24283b}"
+    white="${white:-#a9b1d6}"
+    blue="${blue:-#7aa2f7}"
+    red="${red:-#f7768e}"
+    green="${green:-#9ece6a}"
+}
+load_theme
+
+FONT="${POWERMENU_FONT:-JetBrainsMono Nerd Font}"
+rasi="$(mktemp --suffix=.rasi)"
+trap 'rm -f "$rasi"' EXIT
+cat >"$rasi" <<RASI
+* {
+    bg: $black;  tile: $grey;  fg: $white;  accent: $blue;  selfg: $black;
+    background-color: transparent;
+    text-color: @fg;
+    font: "$FONT 13";
+}
+window {
+    transparency: "real";
+    location: center;
+    anchor: center;
+    width: 520px;
+    background-color: @bg;
+    border: 2px;
+    border-color: @accent;
+    border-radius: 28px;
+    padding: 22px;
+}
+mainbox     { children: [ listview ]; background-color: transparent; }
+listview {
+    columns: 2;
+    lines: 2;
+    flow: horizontal;
+    spacing: 16px;
+    fixed-columns: true;
+    cycle: true;
+    scrollbar: false;
+    background-color: transparent;
+}
+element {
+    padding: 34px 10px;
+    border-radius: 20px;
+    background-color: @tile;
+    text-color: @fg;
+}
+element selected.normal { background-color: @accent; text-color: @selfg; }
+element-text {
+    horizontal-align: 0.5;
+    vertical-align: 0.5;
+    background-color: transparent;
+    text-color: inherit;
+    markup: true;
+}
+RASI
+
+# Nerd Font glyphs (UTF-8 bytes): lock, moon, refresh, power
+G_LOCK=$'\xef\x80\xa3'
+G_SLEEP=$'\xef\x86\x86'
+G_REBOOT=$'\xef\x80\xa1'
+G_POWER=$'\xef\x80\x91'
+tile() { printf "<span size='38pt'>%s</span>\n%s" "$1" "$2"; }
+entries="$(tile "$G_LOCK" Lock)|$(tile "$G_SLEEP" Sleep)|$(tile "$G_REBOOT" Reboot)|$(tile "$G_POWER" Shutdown)"
+
+idx="$(printf '%s' "$entries" | rofi -dmenu -sep '|' -format i -theme "$rasi" \
+    -no-custom -eh 2 -markup-rows -p '' -selected-row 0 \
+    -hover-select -me-select-entry '' -me-accept-entry 'MousePrimary' \
+    -kb-move-char-back 'Control+b' -kb-move-char-forward 'Control+f' \
+    -kb-row-left 'Left,Control+Page_Up' -kb-row-right 'Right,Control+Page_Down' \
+    -kb-custom-1 'l' -kb-custom-2 's' -kb-custom-3 'r' -kb-custom-4 'p')"
+rc=$?
+case $rc in
+0) ;;
+10) idx=0 ;; 11) idx=1 ;; 12) idx=2 ;; 13) idx=3 ;;
+*) exit 0 ;; # closed with Esc
+esac
+
+run() { if [ "$DRY" = 1 ]; then echo "would run: $*"; else "$@"; fi; }
+lock_first() {
+    if [ "$DRY" = 1 ]; then
+        echo "would lock the screen first"
+        return
+    fi
+    if pgrep -x xss-lock >/dev/null; then return; fi # xss-lock locks before suspend by itself
+    "$here/lockscreen" >/dev/null 2>&1 &
+    sleep 1
+}
+
+case "$idx" in
+0) run "$here/lockscreen" ;;
+1)
+    lock_first
+    run systemctl suspend
+    ;;
+2) run systemctl reboot ;;
+3) run systemctl poweroff ;;
+esac

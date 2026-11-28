@@ -1,0 +1,10 @@
+# Upstreams and source builds this setup depends on (generated 2026-11-28)
+# name | remote | branch | commit
+chadwm | https://github.com/siduck/chadwm.git | main | 7991ac8d33878b716e7e7cabf58b47503864f622
+chadwm-config-copy | https://github.com/siduck/chadwm | main | 7991ac8d33878b716e7e7cabf58b47503864f622
+st | https://git.suckless.org/st | HEAD | 6e970474743d57a5d8b054c41fd3bff2bc895742
+dwm | https://git.suckless.org/dwm | rice | 44dbc6809d05b8f2addc483f882e670db0b6b8e9
+slstatus | https://git.suckless.org/slstatus | master | 675c83912ea1aca9834448aaa87a040bc9990c52
+rtl8821au-driver | https://github.com/morrownr/8821au-20210708.git | main | 1a819991f5b75e64dfcf922b96a6681f367cbba0
+facetimehd-driver | https://github.com/patjak/bcwc_pcie.git | master | c9b063a3c04e392e3434516388133d23669a773a
+facetimehd-firmware | https://github.com/patjak/facetimehd-firmware | master | 60ee21228d9ca00a7bd84fdaefaff00a81f1db91

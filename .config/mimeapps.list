@@ -1,0 +1,12 @@
+[Default Applications]
+x-scheme-handler/obsidian=md.obsidian.Obsidian.desktop
+application/vnd.debian.binary-package=Alacritty.desktop
+
+[Added Associations]
+x-scheme-handler/obsidian=md.obsidian.Obsidian.desktop;
+application/pdf=firefox-esr.desktop;ai.storyteller.pdfcraft.desktop;
+application/vnd.debian.binary-package=Alacritty.desktop;
+image/png=firefox-esr.desktop;feh.desktop;
+image/jpeg=firefox-esr.desktop;
+image/webp=firefox-esr.desktop;
+video/mp4=mpv.desktop;

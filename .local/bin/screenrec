@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# screenrec - record the X11 screen with ffmpeg; keeps recording while locked.
+#
+# usage: screenrec [toggle|start|stop|status] [--audio]
+#   no argument = toggle (start if idle, stop if recording)
+#   --audio     also record the default PulseAudio/PipeWire input
+#
+# env: SCREENREC_DIR (default ~/Videos)  SCREENREC_FPS (default 30)
+
+set -u
+
+OUT_DIR="${SCREENREC_DIR:-$HOME/Videos}"
+FPS="${SCREENREC_FPS:-30}"
+RUNDIR="${XDG_RUNTIME_DIR:-/tmp}"
+PIDFILE="$RUNDIR/screenrec.pid"
+FILEFILE="$RUNDIR/screenrec.file"
+LOG="$RUNDIR/screenrec.log"
+
+msg() {
+    echo "screenrec: $1${2:+ - $2}"
+    command -v notify-send >/dev/null 2>&1 &&
+        timeout 2 notify-send -a screenrec "$1" "${2:-}" 2>/dev/null
+    return 0
+}
+die() {
+    msg "Recording failed" "$*"
+    exit 1
+}
+
+running() {
+    [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null
+}
+
+screen_size() {
+    local s=""
+    command -v xdpyinfo >/dev/null 2>&1 &&
+        s=$(xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2; exit}')
+    [ -z "$s" ] && command -v xrandr >/dev/null 2>&1 &&
+        s=$(xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')
+    echo "$s"
+}
+
+start() {
+    local audio=$1 size file cmd=()
+    running && { msg "Already recording" "$(cat "$FILEFILE" 2>/dev/null)"; return 0; }
+    command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg is not installed"
+    [ -n "${DISPLAY:-}" ] || die "DISPLAY is not set"
+    size=$(screen_size)
+    [ -n "$size" ] || die "cannot detect screen size (install x11-utils or x11-xserver-utils)"
+    mkdir -p "$OUT_DIR" || die "cannot create $OUT_DIR"
+    file="$OUT_DIR/rec-$(date +%F_%H-%M-%S).mkv"
+
+    cmd=(ffmpeg -y -loglevel error -f x11grab -framerate "$FPS"
+        -video_size "$size" -i "$DISPLAY")
+    [ "$audio" = 1 ] && cmd+=(-f pulse -i default)
+    cmd+=(-c:v libx264 -preset ultrafast -crf 23 -pix_fmt yuv420p)
+    [ "$audio" = 1 ] && cmd+=(-c:a aac)
+    cmd+=("$file")
+
+    # keep the laptop from idle-sleeping mid-recording (lid close still suspends)
+    command -v systemd-inhibit >/dev/null 2>&1 &&
+        cmd=(systemd-inhibit --what=idle:sleep --who=screenrec --why=recording "${cmd[@]}")
+
+    : >"$LOG"
+    echo "$file" >"$FILEFILE"
+    # detached from the terminal; exec keeps the recorded PID equal to the real process
+    setsid -f bash -c 'echo $$ >"$1"; shift; exec "$@" >>"$0" 2>&1' \
+        "$LOG" "$PIDFILE" "${cmd[@]}" </dev/null >/dev/null 2>&1
+
+    sleep 1
+    if running; then
+        msg "Recording started" "$file"
+    else
+        rm -f "$PIDFILE"
+        die "ffmpeg exited immediately: $(tail -n 3 "$LOG" 2>/dev/null)"
+    fi
+}
+
+stop() {
+    local pid target i file
+    running || { rm -f "$PIDFILE"; msg "Not recording"; return 0; }
+    pid=$(cat "$PIDFILE")
+    # with systemd-inhibit the PID is the wrapper; signal its ffmpeg child instead
+    target=$(pgrep -P "$pid" -x ffmpeg 2>/dev/null | head -n1)
+    kill -INT "${target:-$pid}" 2>/dev/null
+    for i in $(seq 1 100); do # up to 10 s for ffmpeg to finalize the file
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null
+    rm -f "$PIDFILE"
+    file=$(cat "$FILEFILE" 2>/dev/null)
+    msg "Recording saved" "$file"
+}
+
+status() {
+    if running; then
+        echo "recording: $(cat "$FILEFILE" 2>/dev/null)"
+    else
+        echo "idle"
+    fi
+}
+
+action=toggle
+audio=0
+for a in "$@"; do
+    case $a in
+    --audio) audio=1 ;;
+    toggle | start | stop | status) action=$a ;;
+    *)
+        echo "usage: ${0##*/} [toggle|start|stop|status] [--audio]" >&2
+        exit 2
+        ;;
+    esac
+done
+
+case $action in
+start) start "$audio" ;;
+stop) stop ;;
+status) status ;;
+toggle) if running; then stop; else start "$audio"; fi ;;
+esac

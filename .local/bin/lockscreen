@@ -1,0 +1,93 @@
+#!/bin/bash
+# lockscreen - lock the screen with your current wallpaper + bar-theme colours.
+#   lockscreen            lock now (real lock, asks for your login password)
+#   lockscreen --demo     preview in a normal window: nothing is grabbed, password is "demo", Esc quits
+#
+# Wallpaper: first of  $LOCK_WALLPAPER, ~/.cache/current-wallpaper (a file holding the image path),
+#            ~/.fehbg  (feh)  - else a plain theme-colour background.
+here="$(dirname "$(readlink -f "$0")")"
+LOCK="$here/lock"
+[ -x "$LOCK" ] || LOCK="$here/chadlock"
+[ -x "$LOCK" ] || LOCK="$(command -v chadlock)"
+[ -x "$LOCK" ] || {
+    echo "lockscreen: lock binary not found (run 'make' in $here)" >&2
+    exit 2
+}
+
+# ---- colours from the bar theme ---------------------------------------------------
+load_theme() {
+    local bar name f
+    for bar in "$HOME/.config/chadwm/scripts/bar.sh" "$HOME/chadwm/scripts/bar.sh"; do
+        [ -f "$bar" ] || continue
+        name="$(grep -oE 'bar_themes/[A-Za-z0-9_-]+' "$bar" | head -1 | cut -d/ -f2)"
+        [ -n "$name" ] && break
+    done
+    for f in "$HOME/.config/chadwm/scripts/bar_themes/${name:-tokyonight}" \
+        "$HOME/chadwm/scripts/bar_themes/${name:-tokyonight}"; do
+        [ -f "$f" ] && {
+            . "$f"
+            break
+        }
+    done
+    black="${black:-#1a1b26}"
+    white="${white:-#a9b1d6}"
+    green="${green:-#9ece6a}"
+    red="${red:-#f7768e}"
+}
+load_theme
+
+# ---- current wallpaper --------------------------------------------------------------
+find_wallpaper() {
+    local p f
+    if [ -n "${LOCK_WALLPAPER:-}" ] && [ -f "$LOCK_WALLPAPER" ]; then
+        echo "$LOCK_WALLPAPER"
+        return
+    fi
+    for f in "$HOME/.cache/current-wallpaper" "$HOME/.cache/wallpaper" "$HOME/.config/current-wallpaper"; do
+        if [ -f "$f" ]; then
+            p="$(head -1 "$f")"
+            p="${p/#\~/$HOME}"
+            [ -f "$p" ] && {
+                echo "$p"
+                return
+            }
+            [ -f "$f" ] && file -b --mime-type "$f" 2>/dev/null | grep -q '^image/' && {
+                echo "$f"
+                return
+            }
+        fi
+    done
+    if [ -f "$HOME/.fehbg" ]; then
+        p="$(grep -o "'[^']*'" "$HOME/.fehbg" | head -1 | tr -d "'")"
+        [ -f "$p" ] && {
+            echo "$p"
+            return
+        }
+    fi
+}
+
+args=(-f "$white" -a "$green" -e "$red" -b "$black" -n "${LOCK_FONT:-JetBrains Mono}")
+wp="$(find_wallpaper)"
+[ -n "$wp" ] && args+=(-i "$wp")
+args+=(-k "${LOCK_DARKEN:-2}")
+# [ -n"${LOCK_DARKEN:-}" ] && args+=(-k "$LOCK_DARKEN")
+
+if [ "${1:-}" = "--demo" ]; then
+    echo "demo: wallpaper=${wp:-<none, using theme colour>}  (password: demo, Esc to quit)"
+    exec "$LOCK" -d "${args[@]}"
+fi
+
+pgrep -x "$(basename "$LOCK")" >/dev/null && exit 0 # already locked
+
+# Never fail open: if the locker is killed or crashes, start it again.
+# rc 0 = unlocked with the right password, rc 2 = setup problem (don't loop forever).
+while true; do
+    "$LOCK" "${args[@]}"
+    rc=$?
+    [ $rc -eq 0 ] && exit 0
+    if [ $rc -eq 2 ]; then
+        command -v notify-send >/dev/null && notify-send -u critical "lockscreen" "locker could not start (see terminal output)"
+        exit 2
+    fi
+    sleep 0.2
+done

@@ -1,0 +1,138 @@
+#!/bin/bash
+# st-theme - switch the colour theme of st (and every open terminal) instantly, no rebuild.
+#
+#   st-theme nord          switch to a theme (all open terminals + remembered for new ones)
+#   st-theme               no tty (e.g. from a keybind): pick from a rofi/dmenu menu
+#                          in a terminal: list themes with swatches
+#   st-theme --list        list themes
+#   st-theme --random      pick a random theme
+#   st-theme --current     print the active theme
+#   st-theme --apply       apply the remembered theme to THIS terminal (for ~/.zshrc)
+#   st-theme --print NAME  show the escape sequences it would send (debugging)
+#
+# Works by sending the standard OSC colour escape sequences (the same trick pywal uses),
+# so it needs nothing from st except the normal escape-sequence support.
+#
+# Add your own theme: create ~/.config/st-theme/themes/NAME containing one line:
+#   "bg fg black red green yellow blue magenta cyan white brightblue"   (hex colours)
+
+set -u
+CONF="$HOME/.config/st-theme"
+CUR="$CONF/current"
+
+# bg fg  ansi0(black) 1(red) 2(green) 3(yellow) 4(blue) 5(magenta) 6(cyan) 7(white)  12(bright blue)
+# bg/fg/red/green/blue/white come from your bar themes; yellow/magenta/cyan are filled in
+# from each theme's standard palette because the bar themes don't define them.
+declare -A THEMES=(
+  [catppuccin]="#1E1D2D #D9E0EE #282737 #F28FAD #ABE9B3 #FAE3B0 #83bae8 #DDB6F2 #89DCEB #D9E0EE #96CDFB"
+  [dracula]="#21222c #f8f8f2 #282a36 #ff5555 #50fa7b #f1fa8c #bd93f9 #ff79c6 #8be9fd #f8f8f2 #d6acff"
+  [everforest]="#2b3339 #d3c6aa #4e565c #e67e80 #a7c080 #dbbc7f #577b9f #d699b6 #83c092 #d3c6aa #7393b3"
+  [gruvchad]="#222526 #c7b89d #2b2e2f #ec6b64 #89b482 #e9b873 #6080a0 #d3869b #6fa5a0 #c7b89d #6f8faf"
+  [nord]="#2E3440 #D8DEE9 #373d49 #BF616A #A3BE8C #EBCB8B #7292b2 #B48EAD #88C0D0 #D8DEE9 #81A1C1"
+  [onedark]="#1e222a #abb2bf #282c34 #d47d85 #7eca9c #e5c07b #668ee3 #c678dd #56b6c2 #abb2bf #7aa2f7"
+  [tokyonight]="#1a1b26 #a9b1d6 #24283b #f7768e #9ece6a #e0af68 #7aa2f7 #bb9af7 #7dcfff #a9b1d6 #7aa2f7"
+  [tundra]="#111827 #E6EDF3 #303542 #FCA5A5 #A8C5B3 #E8D4B0 #7f92ee #C4B5FD #A5D8E8 #E6EDF3 #A5B4FC"
+)
+
+# ---- colour helpers -----------------------------------------------------------
+rgb() { local h="${1#\#}"; printf '%d %d %d' "0x${h:0:2}" "0x${h:2:2}" "0x${h:4:2}"; }
+# mix A B PCT  -> PCT% of B blended into A
+mix() {
+    local r1 g1 b1 r2 g2 b2
+    read -r r1 g1 b1 <<<"$(rgb "$1")"; read -r r2 g2 b2 <<<"$(rgb "$2")"
+    printf '#%02x%02x%02x' $(((r1*(100-$3)+r2*$3)/100)) $(((g1*(100-$3)+g2*$3)/100)) $(((b1*(100-$3)+b2*$3)/100))
+}
+
+theme_def() {   # prints the definition line for theme $1, or fails
+    if [ -f "$CONF/themes/$1" ]; then head -1 "$CONF/themes/$1"
+    elif [ -n "${THEMES[$1]:-}" ]; then printf '%s' "${THEMES[$1]}"
+    else return 1; fi
+}
+
+all_names() {
+    { printf '%s\n' "${!THEMES[@]}"; ls "$CONF/themes" 2>/dev/null; } | sort -u
+}
+
+# build the escape sequences for a theme
+sequences() {
+    local def bg fg c0 c1 c2 c3 c4 c5 c6 c7 c12
+    def="$(theme_def "$1")" || return 1
+    read -r bg fg c0 c1 c2 c3 c4 c5 c6 c7 c12 <<<"$def"
+    local -a pal=(
+        "$c0" "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$c7"
+        "$(mix "$bg" "$fg" 35)"            # 8  bright black (visible comments)
+        "$(mix "$c1" '#ffffff' 12)"        # 9
+        "$(mix "$c2" '#ffffff' 12)"        # 10
+        "$(mix "$c3" '#ffffff' 12)"        # 11
+        "$c12"                             # 12 bright blue
+        "$(mix "$c5" '#ffffff' 12)"        # 13
+        "$(mix "$c6" '#ffffff' 12)"        # 14
+        "$(mix "$c7" '#ffffff' 40)"        # 15 bright white
+    )
+    local i
+    for i in "${!pal[@]}"; do printf '\033]4;%d;%s\033\\' "$i" "${pal[$i]}"; done
+    printf '\033]10;%s\033\\\033]11;%s\033\\\033]12;%s\033\\' "$fg" "$bg" "$fg"
+    # st keeps default fg/bg/cursor at colour indexes 258/259/256 - set them too so older st builds follow
+    printf '\033]4;258;%s\033\\\033]4;259;%s\033\\\033]4;256;%s\033\\' "$fg" "$bg" "$fg"
+}
+
+# send to every terminal this user has open
+apply_all() {
+    local seq p n=0
+    seq="$(sequences "$1")" || return 1
+    for p in /dev/pts/[0-9]*; do
+        [ -O "$p" ] && [ -w "$p" ] || continue
+        printf '%s' "$seq" > "$p" 2>/dev/null && n=$((n+1))
+    done
+    echo "$n"
+}
+
+swatch() {
+    local def bg fg c0 c1 c2 c3 c4 c5 c6 c7 c12 c r g b out=""
+    def="$(theme_def "$1")" || return
+    read -r bg fg c0 c1 c2 c3 c4 c5 c6 c7 c12 <<<"$def"
+    for c in "$bg" "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$fg"; do
+        read -r r g b <<<"$(rgb "$c")"; out+=$(printf '\033[48;2;%d;%d;%dm  \033[0m' "$r" "$g" "$b")
+    done
+    printf '%s' "$out"
+}
+
+list_themes() {
+    local n cur=""; [ -f "$CUR" ] && cur="$(cat "$CUR")"
+    while read -r n; do
+        printf '%s %-12s %s\n' "$([ "$n" = "$cur" ] && echo '*' || echo ' ')" "$n" "$(swatch "$n")"
+    done < <(all_names)
+}
+
+set_theme() {
+    local n
+    theme_def "$1" >/dev/null || { echo "unknown theme: $1" >&2; echo "available: $(all_names | tr '\n' ' ')" >&2; return 1; }
+    mkdir -p "$CONF"; printf '%s\n' "$1" > "$CUR"
+    n="$(apply_all "$1")"
+    [ -t 1 ] && echo "theme: $1  (applied to $n open terminal(s); new terminals pick it up via --apply)"
+    return 0
+}
+
+pick_menu() {
+    local choice
+    if   command -v rofi  >/dev/null; then choice="$(all_names | rofi -dmenu -i -p 'st theme')"
+    elif command -v dmenu >/dev/null; then choice="$(all_names | dmenu -i -l 10 -p 'st theme:')"
+    else echo "need rofi or dmenu for the menu" >&2; return 1; fi
+    [ -n "$choice" ] && set_theme "$choice"
+}
+
+case "${1:-}" in
+    "")
+        if [ -t 0 ]; then list_themes; echo; echo "usage: st-theme <name> | --random | --current | --apply"
+        else pick_menu; fi ;;
+    -l|--list)    list_themes ;;
+    -c|--current) cat "$CUR" 2>/dev/null || echo "(none set)" ;;
+    -r|--random)  set_theme "$(all_names | shuf -n1)" ;;
+    --apply)
+        [ -f "$CUR" ] || exit 0
+        case "${TERM:-}" in st*|xterm*) sequences "$(cat "$CUR")" ;; esac ;;
+    --print)      sequences "${2:?theme name needed}" | sed 's/\x1b/<ESC>/g'; echo ;;
+    --menu)       pick_menu ;;
+    -h|--help)    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *)            set_theme "$1" ;;
+esac

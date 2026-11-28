@@ -1,0 +1,10 @@
+# Tools installed outside apt (generated 2026-11-28)
+deno: deno 2.9.8 (stable, release, x86_64-unknown-linux-gnu)
+node via nvm: v24.22.1 
+yt-dlp: 2026.11.24.232653
+neovim: NVIM v0.12.5  (built from source in ~/neovim)
+pandoc: pandoc 3.12.1
+tectonic: Tectonic 0.17.0
+cargo bins: lookas totpyx 
+agy (Antigravity launcher): large binary, reinstall from the vendor
+wakatime: terminal-wakatime lives in ~/.wakatime (config/API key NOT backed up)

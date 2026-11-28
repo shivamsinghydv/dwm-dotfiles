@@ -1,0 +1,1 @@
+0 */3 * * * DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority /home/shivam/.local/bin/wallpaper-switch.sh

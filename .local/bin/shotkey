@@ -1,0 +1,24 @@
+#!/bin/sh
+# usage: shotkey press | release
+STATE=/tmp/shotkey.state
+HOLD=0.35
+
+case "$1" in
+press)
+    [ -e "$STATE" ] && exit 0
+    : > "$STATE"
+    (
+        sleep "$HOLD"
+        if [ -e "$STATE" ]; then      # still pending = key is being held
+            rm -f "$STATE"
+            exec "$HOME/.local/bin/shot" region
+        fi
+    ) >/dev/null 2>&1 &
+    ;;
+release)
+    if [ -e "$STATE" ]; then          # released before the timer = tap
+        rm -f "$STATE"
+        "$HOME/.local/bin/shot" full
+    fi
+    ;;
+esac

@@ -1,0 +1,41 @@
+#!/bin/bash
+# autolock - lock automatically after you stop using the PC.
+#   autolock                 10 minutes (default)
+#   autolock --minutes 15    any number of minutes
+#   autolock --seconds 20    short timeout for testing
+#   autolock --stop          turn it off again
+#   autolock --status
+# Also locks before suspend / lid close (xss-lock's --transfer-sleep-lock).
+# Needs: xss-lock, xset.  (Debian/Ubuntu: sudo apt install xss-lock x11-xserver-utils)
+here="$(dirname "$(readlink -f "$0")")"
+secs=$((${AUTOLOCK_MIN:-15} * 60))
+
+case "${1:-}" in
+--stop)
+    pkill -x xss-lock && echo "autolock off" || echo "autolock was not running"
+    xset s default
+    exit 0
+    ;;
+--status)
+    pgrep -x xss-lock >/dev/null && echo "autolock on  ($(xset q | grep -o 'timeout: *[0-9]*') s)" || echo "autolock off"
+    exit 0
+    ;;
+--minutes) secs=$((${2:?minutes?} * 60)) ;;
+--seconds) secs=${2:?seconds?} ;;
+"") ;;
+*)
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1
+    ;;
+esac
+
+command -v xss-lock >/dev/null || {
+    echo "xss-lock not installed (sudo apt install xss-lock)" >&2
+    exit 1
+}
+pkill -x xss-lock 2>/dev/null
+xset s "$secs" 0 # idle timeout in seconds, no cycling
+xset s noblank   # the timer only triggers the locker, it doesn't blank the screen itself
+xss-lock --transfer-sleep-lock -- "$here/lockscreen" >/dev/null 2>&1 &
+disown
+echo "autolock on: locks after $((secs / 60)) min $((secs % 60)) s of inactivity"
